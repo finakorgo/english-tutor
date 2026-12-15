@@ -599,7 +599,7 @@ export default function App() {
                   Fale qualquer frase em inglês (ou pressione{" "}
                   <strong>Espaço</strong>). Se houver algum erro de preposição,
                   gramática ou pronúncia, o tutor corrigirá com{" "}
-                  <strong>Small correction</strong> igual ao Gliglish.
+                  <strong>Small correction.</strong> 
                 </p>
               </div>
             )}
@@ -761,7 +761,7 @@ export default function App() {
                     disabled={isLoading}
                     style={styles.recordBtn}
                   >
-                    <Mic size={22} /> Falar em Inglês (Espaço)
+                    <Mic size={22} /> Falar (Espaço)
                   </button>
                 ) : (
                   <button

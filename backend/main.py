@@ -1,5 +1,7 @@
 import os
 import io
+import re
+import ast
 import json
 import base64
 import asyncio
@@ -96,9 +98,9 @@ CODE_MODE_TOOLS = [
         "function": {
             "name": "execute_python_workflow",
             "description": (
-                "Executes a restricted Python workflow in a local sandbox to check grammar, "
-                "inspect conversation history, or submit the final tutor response via "
-                "submit_tutor_reply(corrected_sentence, explanation_pt, reply, reply_pt)."
+                "Executes a restricted Python workflow in a local sandbox. "
+                "Do NOT redefine submit_tutor_reply; call the pre-loaded function directly: "
+                "submit_tutor_reply(corrected_sentence='...', explanation_pt='...', reply='...', reply_pt='...')"
             ),
             "parameters": {
                 "type": "object",
@@ -106,8 +108,8 @@ CODE_MODE_TOOLS = [
                     "code": {
                         "type": "string",
                         "description": (
-                            "Valid Python code body (without markdown fences). Must call "
-                            "submit_tutor_reply(...) or return a dict with the tutor response."
+                            "Executable Python code calling the pre-loaded submit_tutor_reply(...) "
+                            "function directly. Never define def submit_tutor_reply."
                         ),
                     }
                 },
@@ -156,32 +158,28 @@ Target Language: {lang_name} | Scenario: {scenario} ({scenario_desc}) | Student 
 
 CODE MODE ARCHITECTURE:
 You have ONE tool: `execute_python_workflow(code)`.
-Inside `code`, write Python code using the functions pre-loaded in the sandbox global scope:
+The following functions are ALREADY defined in the sandbox global scope (DO NOT redefine them with `def`):
+- `get_recent_turns(limit=6)` -> returns recent conversation turns
+- `analyze_sentence_diff(user_sentence, corrected_sentence)` -> returns diff info
+- `submit_tutor_reply(corrected_sentence, explanation_pt, reply, reply_pt)` -> submits the final response
 
-```python
-def get_recent_turns(limit: int = 6) -> list[dict]:
-    \"\"\"Returns the last conversation turns ({{'role': ..., 'content': ...}}).\"\"\"
-
-def analyze_sentence_diff(user_sentence: str, corrected_sentence: str) -> dict:
-    \"\"\"Compares user_sentence vs corrected_sentence (ignoring case/punctuation) and returns {{'has_changes': bool, 'word_count_diff': int}}.\"\"\"
-
-def submit_tutor_reply(
-    corrected_sentence: str,
-    explanation_pt: str,
-    reply: str,
-    reply_pt: str,
-) -> dict:
-    \"\"\"Registers and validates the final tutor response. Always call and return this.\"\"\"
-```
+EXAMPLE OF VALID `code` ARGUMENT:
+submit_tutor_reply(
+    corrected_sentence="",
+    explanation_pt="",
+    reply="That sounds great! What do you enjoy most about it?",
+    reply_pt="Isso parece ótimo! O que você mais gosta nisso?"
+)
 
 INSTRUCTIONS:
 1. Inspect the user's transcribed {lang_name} sentence for grammar, preposition, agreement, vocabulary, or unnatural phrasing (ignore missing punctuation or capitalization from speech-to-text).
-2. Always call `execute_python_workflow` once per turn, calling `submit_tutor_reply(...)` with:
+2. Always call `execute_python_workflow` once per turn, directly invoking `submit_tutor_reply(...)` with:
    - `corrected_sentence`: Full, natural native-sounding {lang_name} version of what the user meant, or `""` if already completely natural and error-free.
    - `explanation_pt`: If `corrected_sentence` is non-empty, 1 to 2 short, direct sentences in Brazilian Portuguese explaining what changed and why; otherwise `""`.
-   - `reply`: Your natural, engaging conversational response strictly in {lang_name}, reacting to what the user said and asking a relevant follow-up question.
+   - `reply`: Your natural, engaging conversational response strictly in {lang_name} (1 to 3 sentences, matching the depth of the user's message), reacting to what the user said and asking a relevant follow-up question.
    - `reply_pt`: Natural Brazilian Portuguese translation of `reply`.
-3. Do not use `import` or file/network operations inside the sandbox code.
+3. NEVER write `def submit_tutor_reply(...)` or placeholder functions inside `code`.
+4. Do not use `import` or file/network operations inside the sandbox code.
 """
 
 
@@ -189,6 +187,74 @@ conversation_history: list[dict] = [
     {"role": "system", "content": build_system_prompt("free", "intermediate", "en")}
 ]
 history_lock = asyncio.Lock()
+
+
+def _parse_first_json_object(raw_text: str) -> dict:
+    """Extrai e decodifica o primeiro objeto JSON válido, tolerando quebras de linha literais ou texto extra."""
+    cleaned = re.sub(r"<think>.*?</think>", "", raw_text or "", flags=re.DOTALL).strip()
+    if cleaned.startswith("```"):
+        lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
+        cleaned = "\n".join(lines).strip()
+
+    start_idx = cleaned.find("{")
+    if start_idx == -1:
+        raise ValueError("Nenhum objeto JSON encontrado na resposta.")
+
+    candidate = cleaned[start_idx:]
+    decoder = json.JSONDecoder(strict=False)
+    try:
+        obj, _ = decoder.raw_decode(candidate)
+        if isinstance(obj, dict):
+            return obj
+    except json.JSONDecodeError:
+        pass
+
+    # Fallback para argumentos truncados por max_tokens (ex: {"code": "submit_tutor_reply(...
+    code_match = re.search(r'"code"\s*:\s*"(.*)', candidate, flags=re.DOTALL)
+    if code_match:
+        partial = code_match.group(1)
+        if partial.endswith('"}'):
+            partial = partial[:-2]
+        elif partial.endswith('"'):
+            partial = partial[:-1]
+        try:
+            unescaped = json.loads(f'"{partial}"')
+        except Exception:
+            unescaped = (
+                partial.replace("\\n", "\n")
+                .replace('\\"', '"')
+                .replace("\\'", "'")
+                .replace("\\\\", "\\")
+            )
+        return {"code": unescaped}
+
+    raise ValueError(f"JSON inválido ou truncado recebido do modelo: {candidate[:250]}")
+
+
+def _recover_truncated_submit_call(code_text: str) -> dict | None:
+    """Recupera argumentos de submit_tutor_reply(...) mesmo se o modelo cortou o fechamento por limite de tokens."""
+    if "submit_tutor_reply" not in code_text:
+        return None
+
+    fields = {}
+    for key in ("corrected_sentence", "explanation_pt", "reply", "reply_pt"):
+        m = re.search(
+            rf"""{key}\s*=\s*(?P<q>["'])(?P<val>(?:\\.|(?!(?P=q)).)*)(?P=q)?""",
+            code_text,
+            flags=re.DOTALL,
+        )
+        if m:
+            val = m.group("val").replace("\\n", " ").replace('\\"', '"').replace("\\'", "'").strip()
+            fields[key] = val
+
+    if fields.get("reply"):
+        return {
+            "corrected_sentence": fields.get("corrected_sentence", ""),
+            "explanation_pt": fields.get("explanation_pt", ""),
+            "reply": fields.get("reply", ""),
+            "reply_pt": fields.get("reply_pt", ""),
+        }
+    return None
 
 
 def execute_python_sandbox(raw_code: str, user_text: str, history_snapshot: list[dict]) -> dict:
@@ -245,22 +311,64 @@ def execute_python_sandbox(raw_code: str, user_text: str, history_snapshot: list
         "submit_tutor_reply": submit_tutor_reply,
     }
 
-    indented_body = "\n".join(f"    {line}" for line in cleaned.splitlines())
-    wrapped_source = f"def __workflow__():\n{indented_body}\n__workflow_result__ = __workflow__()\n"
+    try:
+        tree = ast.parse(cleaned, mode="exec")
+    except SyntaxError:
+        recovered = _recover_truncated_submit_call(cleaned)
+        if recovered is not None:
+            return recovered
+        raise
+
+    filtered_body = [
+        node for node in tree.body
+        if not (
+            isinstance(node, ast.FunctionDef)
+            and node.name in ("submit_tutor_reply", "get_recent_turns", "analyze_sentence_diff")
+        )
+    ]
+    if not filtered_body:
+        raise ValueError("O modelo apenas redefiniu submit_tutor_reply sem chamá-la.")
+
+    if isinstance(filtered_body[-1], ast.Expr):
+        filtered_body[-1] = ast.Return(value=filtered_body[-1].value)
+
+    func_def = ast.FunctionDef(
+        name="__workflow__",
+        args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
+        body=filtered_body,
+        decorator_list=[],
+    )
+    module = ast.Module(body=[func_def], type_ignores=[])
+    ast.fix_missing_locations(module)
 
     stdout_buffer = io.StringIO()
-    compiled = compile(wrapped_source, "<code-mode-tutor>", "exec")
+    compiled = compile(module, "<code-mode-tutor>", "exec")
     with redirect_stdout(stdout_buffer):
         exec(compiled, sandbox_globals, sandbox_globals)
+        workflow_res = sandbox_globals["__workflow__"]()
 
     if submitted_payload is not None:
         return submitted_payload
 
-    workflow_res = sandbox_globals.get("__workflow_result__")
     if isinstance(workflow_res, dict) and "reply" in workflow_res:
         return workflow_res
 
-    raise ValueError("O workflow Python não chamou submit_tutor_reply nem retornou um dict válido.")
+    printed = stdout_buffer.getvalue().strip()
+    if "{" in printed:
+        try:
+            parsed_out = _parse_first_json_object(printed)
+            if "reply" in parsed_out:
+                return parsed_out
+        except Exception:
+            pass
+
+    recovered = _recover_truncated_submit_call(cleaned)
+    if recovered is not None:
+        return recovered
+
+    raise ValueError(
+        f"O workflow Python não chamou submit_tutor_reply nem retornou um dict válido. Código gerado:\n{cleaned}"
+    )
 
 
 def _transcribe(path: str, language: str = "en") -> str:
@@ -311,17 +419,19 @@ def _extract_ai_tutor_data(data: dict, user_text: str, history_snapshot: list[di
         fn = tc.get("function") or {}
         if fn.get("name") == "execute_python_workflow":
             raw_args = fn.get("arguments") or "{}"
-            parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            parsed_args = (
+                _parse_first_json_object(raw_args)
+                if isinstance(raw_args, str)
+                else raw_args
+            )
             code = parsed_args.get("code", "")
             return execute_python_sandbox(code, user_text, history_snapshot)
 
     content = (message.get("content") or "").strip()
     if content:
-        cleaned = content.strip()
-        if cleaned.startswith("```"):
-            lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
-            cleaned = "\n".join(lines).strip()
-        return json.loads(cleaned)
+        if "submit_tutor_reply" in content and not content.lstrip().startswith("{"):
+            return execute_python_sandbox(content, user_text, history_snapshot)
+        return _parse_first_json_object(content)
 
     raise ValueError("Nenhuma chamada execute_python_workflow ou JSON válido retornado pelo modelo.")
 
@@ -400,7 +510,7 @@ async def chat_audio(
                 "function": {"name": "execute_python_workflow"},
             },
             "temperature": 0.3,
-            "max_tokens": 550,
+            "max_tokens": 1800,
             "stream": False,
             "reasoning": {"enabled": False},
         }
