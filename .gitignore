@@ -1,0 +1,19 @@
+# Dependências Python
+backend/venv/
+__pycache__/
+*.pyc
+
+# Dependências Node
+frontend/node_modules/
+
+# Build
+dist/
+build/
+
+# Ambiente
+.env
+.env.local
+
+# IDE
+.vscode/
+.idea/

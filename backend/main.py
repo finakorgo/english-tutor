@@ -1,0 +1,500 @@
+import os
+import io
+import json
+import base64
+import asyncio
+import tempfile
+import logging
+import traceback
+from pathlib import Path
+from contextlib import redirect_stdout
+
+import requests
+import edge_tts
+from fastapi import FastAPI, UploadFile, File, Form
+from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.cors import CORSMiddleware
+from faster_whisper import WhisperModel
+
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("tutor")
+
+app = FastAPI()
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# --- Magnitude / llama.cpp --------------------------------------------------
+MAGNITUDE_BASE_URL = os.getenv("MAGNITUDE_BASE_URL", "http://127.0.0.1:8080/v1").rstrip("/")
+if not MAGNITUDE_BASE_URL.endswith("/v1"):
+    MAGNITUDE_BASE_URL = f"{MAGNITUDE_BASE_URL}/v1"
+
+MAGNITUDE_MODEL = os.getenv(
+    "MAGNITUDE_MODEL",
+    "hf:ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
+)
+
+MAGNITUDE_TIMEOUT = int(os.getenv("MAGNITUDE_TIMEOUT", "120"))
+MAGNITUDE_API_KEY = os.getenv("MAGNITUDE_API_KEY", "")
+
+
+def chat_endpoint() -> str:
+    return f"{MAGNITUDE_BASE_URL}/chat/completions"
+
+
+def headers() -> dict:
+    h = {"Content-Type": "application/json"}
+    if MAGNITUDE_API_KEY:
+        h["Authorization"] = f"Bearer {MAGNITUDE_API_KEY}"
+    return h
+
+
+# --- Whisper (Multilíngue: Inglês e Italiano) -------------------------------
+log.info("Carregando Whisper small multilíngue (int8, CPU)...")
+whisper_model = WhisperModel("small", device="cpu", compute_type="int8")
+log.info("Whisper pronto.")
+
+
+SCENARIOS_BY_LANG = {
+    "en": {
+        "free": "Have a natural, casual conversation about everyday topics, hobbies, or news.",
+        "interview": "Act as a friendly HR recruiter conducting a job interview for a tech/web developer role. Ask one realistic interview question at a time.",
+        "travel": "Act as a hotel receptionist, airport staff, or local guide helping a tourist navigate an English-speaking city.",
+        "restaurant": "Act as a waiter/waitress at a busy restaurant taking the user's order and making recommendations.",
+        "coffee": "Act as a friendly barista at a cozy coffee shop in New York taking the user's drink and pastry order, asking about size and milk preferences.",
+        "doctor": "Act as a caring general practitioner doctor at a clinic asking the user about their symptoms, how long they have felt that way, and giving simple advice.",
+        "meeting": "Act as a supportive tech lead in a daily stand-up meeting asking the user what they worked on yesterday, what they are doing today, and if they have any blockers.",
+        "immigration": "Act as a polite US border control / immigration officer at the airport asking the user about the purpose of their visit, how long they are staying, and where they will stay.",
+    },
+    "it": {
+        "free": "Fai una conversazione naturale e informale su argomenti quotidiani, hobby o attualità.",
+        "interview": "Agisci come un recruiter HR cordiale che conduce un colloquio di lavoro per un ruolo di sviluppatore tech/web. Fai una domanda realistica alla volta.",
+        "travel": "Agisci come receptionist d'albergo, personale aeroportuale o guida locale che aiuta un turista a orientarsi in una città italiana.",
+        "restaurant": "Agisci come cameriere/a in una trattoria o ristorante italiano affollato che prende l'ordinazione dell'utente e dà consigli sui piatti.",
+        "coffee": "Agisci come un barista cordiale in un bar/caffetteria a Roma o Milano che prende l'ordinazione di caffè e cornetto dell'utente.",
+        "doctor": "Agisci come un medico di base premuroso in un ambulatorio che chiede all'utente i suoi sintomi, da quanto tempo sta così e dà semplici consigli.",
+        "meeting": "Agisci come un tech lead collaborativo in un daily stand-up meeting che chiede all'utente su cosa ha lavorato ieri, cosa farà oggi e se ci sono blocchi.",
+        "immigration": "Agisci come un gentile agente della polizia di frontiera all'aeroporto di Roma Fiumicino che chiede il motivo del viaggio, la durata e dove alloggerà.",
+    },
+}
+
+LEVELS = {
+    "beginner": "Use simple, clear vocabulary and short sentences. Speak patiently.",
+    "intermediate": "Use natural everyday language with common idioms and moderate sentence complexity.",
+    "advanced": "Use rich vocabulary, idiomatic expressions, and natural native-like phrasing.",
+}
+
+# ============================================================================
+# CODE MODE: FERRAMENTA ÚNICA & SANDBOX PYTHON RESTRITA
+# ============================================================================
+CODE_MODE_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "execute_python_workflow",
+            "description": (
+                "Executes a restricted Python workflow in a local sandbox to check grammar, "
+                "inspect conversation history, or submit the final tutor response via "
+                "submit_tutor_reply(corrected_sentence, explanation_pt, reply, reply_pt)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": (
+                            "Valid Python code body (without markdown fences). Must call "
+                            "submit_tutor_reply(...) or return a dict with the tutor response."
+                        ),
+                    }
+                },
+                "required": ["code"],
+            },
+        },
+    }
+]
+
+SAFE_BUILTINS = {
+    "len": len,
+    "str": str,
+    "int": int,
+    "float": float,
+    "bool": bool,
+    "list": list,
+    "dict": dict,
+    "set": set,
+    "tuple": tuple,
+    "range": range,
+    "enumerate": enumerate,
+    "zip": zip,
+    "min": min,
+    "max": max,
+    "sum": sum,
+    "sorted": sorted,
+    "any": any,
+    "all": all,
+    "isinstance": isinstance,
+    "print": print,
+    "ValueError": ValueError,
+    "TypeError": TypeError,
+    "KeyError": KeyError,
+}
+
+
+def build_system_prompt(scenario: str = "free", level: str = "intermediate", language: str = "en") -> str:
+    lang = "it" if language == "it" else "en"
+    lang_name = "Italian" if lang == "it" else "English"
+    scenarios = SCENARIOS_BY_LANG[lang]
+    scenario_desc = scenarios.get(scenario, scenarios["free"])
+    level_desc = LEVELS.get(level, LEVELS["intermediate"])
+
+    return f"""You are an attentive, engaging {lang_name} conversation tutor like Gliglish for a Brazilian student.
+Target Language: {lang_name} | Scenario: {scenario} ({scenario_desc}) | Student level: {level} ({level_desc}).
+
+CODE MODE ARCHITECTURE:
+You have ONE tool: `execute_python_workflow(code)`.
+Inside `code`, write Python code using the functions pre-loaded in the sandbox global scope:
+
+```python
+def get_recent_turns(limit: int = 6) -> list[dict]:
+    \"\"\"Returns the last conversation turns ({{'role': ..., 'content': ...}}).\"\"\"
+
+def analyze_sentence_diff(user_sentence: str, corrected_sentence: str) -> dict:
+    \"\"\"Compares user_sentence vs corrected_sentence (ignoring case/punctuation) and returns {{'has_changes': bool, 'word_count_diff': int}}.\"\"\"
+
+def submit_tutor_reply(
+    corrected_sentence: str,
+    explanation_pt: str,
+    reply: str,
+    reply_pt: str,
+) -> dict:
+    \"\"\"Registers and validates the final tutor response. Always call and return this.\"\"\"
+```
+
+INSTRUCTIONS:
+1. Inspect the user's transcribed {lang_name} sentence for grammar, preposition, agreement, vocabulary, or unnatural phrasing (ignore missing punctuation or capitalization from speech-to-text).
+2. Always call `execute_python_workflow` once per turn, calling `submit_tutor_reply(...)` with:
+   - `corrected_sentence`: Full, natural native-sounding {lang_name} version of what the user meant, or `""` if already completely natural and error-free.
+   - `explanation_pt`: If `corrected_sentence` is non-empty, 1 to 2 short, direct sentences in Brazilian Portuguese explaining what changed and why; otherwise `""`.
+   - `reply`: Your natural, engaging conversational response strictly in {lang_name}, reacting to what the user said and asking a relevant follow-up question.
+   - `reply_pt`: Natural Brazilian Portuguese translation of `reply`.
+3. Do not use `import` or file/network operations inside the sandbox code.
+"""
+
+
+conversation_history: list[dict] = [
+    {"role": "system", "content": build_system_prompt("free", "intermediate", "en")}
+]
+history_lock = asyncio.Lock()
+
+
+def execute_python_sandbox(raw_code: str, user_text: str, history_snapshot: list[dict]) -> dict:
+    """Executa o código Python gerado pelo modelo em sandbox restrita sem acesso a OS/rede."""
+    if not raw_code or not isinstance(raw_code, str):
+        raise ValueError("Código Python vazio recebido na sandbox.")
+
+    cleaned = raw_code.strip()
+    if cleaned.startswith("```"):
+        lines = cleaned.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        cleaned = "\n".join(lines).strip()
+
+    submitted_payload: dict | None = None
+
+    def get_recent_turns(limit: int = 6) -> list[dict]:
+        safe_limit = max(1, min(12, int(limit)))
+        turns = [m for m in history_snapshot if m.get("role") in ("user", "assistant")]
+        return turns[-safe_limit:]
+
+    def analyze_sentence_diff(user_sentence: str, corrected_sentence: str) -> dict:
+        u_clean = (user_sentence or "").strip().lower().rstrip(".!?")
+        c_clean = (corrected_sentence or "").strip().lower().rstrip(".!?")
+        has_changes = bool(c_clean) and (u_clean != c_clean)
+        return {
+            "has_changes": has_changes,
+            "word_count_diff": len(c_clean.split()) - len(u_clean.split()) if has_changes else 0,
+        }
+
+    def submit_tutor_reply(
+        corrected_sentence: str = "",
+        explanation_pt: str = "",
+        reply: str = "",
+        reply_pt: str = "",
+    ) -> dict:
+        nonlocal submitted_payload
+        submitted_payload = {
+            "corrected_sentence": str(corrected_sentence or ""),
+            "explanation_pt": str(explanation_pt or ""),
+            "reply": str(reply or ""),
+            "reply_pt": str(reply_pt or ""),
+        }
+        return submitted_payload
+
+    sandbox_globals = {
+        "__builtins__": SAFE_BUILTINS,
+        "json": json,
+        "user_text": user_text,
+        "get_recent_turns": get_recent_turns,
+        "analyze_sentence_diff": analyze_sentence_diff,
+        "submit_tutor_reply": submit_tutor_reply,
+    }
+
+    indented_body = "\n".join(f"    {line}" for line in cleaned.splitlines())
+    wrapped_source = f"def __workflow__():\n{indented_body}\n__workflow_result__ = __workflow__()\n"
+
+    stdout_buffer = io.StringIO()
+    compiled = compile(wrapped_source, "<code-mode-tutor>", "exec")
+    with redirect_stdout(stdout_buffer):
+        exec(compiled, sandbox_globals, sandbox_globals)
+
+    if submitted_payload is not None:
+        return submitted_payload
+
+    workflow_res = sandbox_globals.get("__workflow_result__")
+    if isinstance(workflow_res, dict) and "reply" in workflow_res:
+        return workflow_res
+
+    raise ValueError("O workflow Python não chamou submit_tutor_reply nem retornou um dict válido.")
+
+
+def _transcribe(path: str, language: str = "en") -> str:
+    lang = "it" if language == "it" else "en"
+    prompt = (
+        "Ciao, sto praticando la mia conversazione in italiano."
+        if lang == "it"
+        else "Hello, I am practicing my English conversation."
+    )
+    segments, _ = whisper_model.transcribe(
+        path,
+        language=lang,
+        beam_size=1,
+        initial_prompt=prompt,
+    )
+    return " ".join(seg.text for seg in segments).strip()
+
+
+def _normalize_tutor_result(ai_data: dict, user_text: str, language: str = "en") -> dict:
+    fallback = "Puoi ripetere, per favore?" if language == "it" else "Could you repeat that?"
+    corrected_sentence = (ai_data.get("corrected_sentence") or "").strip() or None
+    explanation_pt = (ai_data.get("explanation_pt") or "").strip() or None
+    reply_text = (ai_data.get("reply") or "").strip() or fallback
+    reply_pt = (ai_data.get("reply_pt") or "").strip()
+
+    if (
+        corrected_sentence
+        and corrected_sentence.lower().rstrip(".!?")
+        == user_text.strip().lower().rstrip(".!?")
+    ):
+        corrected_sentence = None
+        explanation_pt = None
+
+    return {
+        "corrected_sentence": corrected_sentence,
+        "explanation_pt": explanation_pt,
+        "reply": reply_text,
+        "reply_pt": reply_pt,
+    }
+
+
+def _extract_ai_tutor_data(data: dict, user_text: str, history_snapshot: list[dict]) -> dict:
+    choice = (data.get("choices") or [{}])[0]
+    message = choice.get("message") or {}
+    tool_calls = message.get("tool_calls") or []
+
+    for tc in tool_calls:
+        fn = tc.get("function") or {}
+        if fn.get("name") == "execute_python_workflow":
+            raw_args = fn.get("arguments") or "{}"
+            parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
+            code = parsed_args.get("code", "")
+            return execute_python_sandbox(code, user_text, history_snapshot)
+
+    content = (message.get("content") or "").strip()
+    if content:
+        cleaned = content.strip()
+        if cleaned.startswith("```"):
+            lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("```")]
+            cleaned = "\n".join(lines).strip()
+        return json.loads(cleaned)
+
+    raise ValueError("Nenhuma chamada execute_python_workflow ou JSON válido retornado pelo modelo.")
+
+
+@app.get("/api/health")
+def health():
+    try:
+        r = requests.get(f"{MAGNITUDE_BASE_URL}/models", timeout=5)
+        models = r.json().get("data", []) if r.ok else []
+        names = [m.get("id") for m in models if isinstance(m, dict)]
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": str(exc),
+            "chat_url": chat_endpoint(),
+            "mode": "code-mode-python",
+        }
+
+    return {
+        "ok": True,
+        "mode": "code-mode-python",
+        "chat_url": chat_endpoint(),
+        "configured_model": MAGNITUDE_MODEL,
+        "available_models": names,
+    }
+
+
+@app.post("/api/chat-audio")
+async def chat_audio(
+    audio: UploadFile = File(...),
+    scenario: str = Form("free"),
+    level: str = Form("intermediate"),
+    voice: str = Form("en-US-JennyNeural"),
+    language: str = Form("en"),
+):
+    lang = "it" if language == "it" else "en"
+
+    if lang == "it" and not voice.startswith("it-"):
+        active_voice = "it-IT-ElsaNeural"
+    elif lang == "en" and not voice.startswith("en-"):
+        active_voice = "en-US-JennyNeural"
+    else:
+        active_voice = voice
+
+    async with history_lock:
+        conversation_history[0]["content"] = build_system_prompt(scenario, level, lang)
+
+        if len(conversation_history) > 9:
+            del conversation_history[1:-8]
+
+        history_snapshot = [dict(item) for item in conversation_history]
+
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".webm") as tmp:
+        tmp.write(await audio.read())
+        tmp_path = tmp.name
+
+    tts_path = tmp_path + ".mp3"
+
+    try:
+        user_text = await run_in_threadpool(_transcribe, tmp_path, lang)
+
+        if not user_text:
+            return {"error": "Não consegui ouvir nada. Tente falar mais perto do microfone."}
+
+        request_messages = [
+            *history_snapshot,
+            {"role": "user", "content": user_text},
+        ]
+
+        payload = {
+            "model": MAGNITUDE_MODEL,
+            "messages": request_messages,
+            "tools": CODE_MODE_TOOLS,
+            "tool_choice": {
+                "type": "function",
+                "function": {"name": "execute_python_workflow"},
+            },
+            "temperature": 0.3,
+            "max_tokens": 550,
+            "stream": False,
+            "reasoning": {"enabled": False},
+        }
+
+        try:
+            res = await run_in_threadpool(
+                lambda: requests.post(
+                    chat_endpoint(),
+                    json=payload,
+                    headers=headers(),
+                    timeout=MAGNITUDE_TIMEOUT,
+                )
+            )
+            res.raise_for_status()
+        except requests.exceptions.ConnectionError:
+            return {
+                "error": f"Servidor IA não acessível em {chat_endpoint()}. "
+                         "Confira se o llama-server está rodando e use /api/health."
+            }
+        except requests.exceptions.HTTPError as exc:
+            body = exc.response.text[:300] if exc.response is not None else ""
+            return {
+                "error": f"Erro do servidor ({exc.response.status_code}): {body}"
+            }
+
+        try:
+            ai_data = await run_in_threadpool(
+                _extract_ai_tutor_data,
+                res.json(),
+                user_text,
+                history_snapshot,
+            )
+        except Exception as exc:
+            log.warning("Falha na sandbox Code Mode (%s):\n%s", exc, traceback.format_exc())
+            return {
+                "error": f"Falha ao executar workflow Code Mode: {exc}",
+                "raw": res.text[:500],
+            }
+
+        tutor_result = _normalize_tutor_result(ai_data, user_text, lang)
+
+        corrected_sentence = tutor_result["corrected_sentence"]
+        explanation_pt = tutor_result["explanation_pt"]
+        reply_text = tutor_result["reply"]
+        reply_pt = tutor_result["reply_pt"]
+
+        correction_prefix = "Piccola correzione:" if lang == "it" else "Small correction:"
+        spoken_reply = (
+            f"{correction_prefix} {corrected_sentence}. {reply_text}"
+            if corrected_sentence
+            else reply_text
+        )
+
+        async with history_lock:
+            conversation_history.append({"role": "user", "content": user_text})
+            conversation_history.append({
+                "role": "assistant",
+                "content": json.dumps({
+                    "corrected_sentence": corrected_sentence or "",
+                    "explanation_pt": explanation_pt or "",
+                    "reply": reply_text,
+                    "reply_pt": reply_pt,
+                }, ensure_ascii=False),
+            })
+
+        await edge_tts.Communicate(spoken_reply, active_voice).save(tts_path)
+
+        with open(tts_path, "rb") as audio_file:
+            audio_base64 = base64.b64encode(audio_file.read()).decode("utf-8")
+
+        return {
+            "user_text": user_text,
+            "corrected_sentence": corrected_sentence,
+            "explanation_pt": explanation_pt,
+            "reply": reply_text,
+            "reply_pt": reply_pt,
+            "audio_base64": audio_base64,
+        }
+
+    finally:
+        for path in (tmp_path, tts_path):
+            Path(path).unlink(missing_ok=True)
+
+
+@app.post("/api/reset")
+def reset_chat(
+    scenario: str = Form("free"),
+    level: str = Form("intermediate"),
+    language: str = Form("en"),
+):
+    lang = "it" if language == "it" else "en"
+    conversation_history.clear()
+    conversation_history.append({
+        "role": "system",
+        "content": build_system_prompt(scenario, level, lang),
+    })
+    return {"status": "ok"}
