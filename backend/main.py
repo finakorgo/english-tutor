@@ -9,9 +9,9 @@ import tempfile
 import logging
 import traceback
 from pathlib import Path
-from contextlib import redirect_stdout
+from contextlib import asynccontextmanager, redirect_stdout
 
-import requests
+import httpx
 import edge_tts
 from fastapi import FastAPI, UploadFile, File, Form
 from fastapi.concurrency import run_in_threadpool
@@ -20,14 +20,6 @@ from faster_whisper import WhisperModel
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("tutor")
-
-app = FastAPI()
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
 
 # --- Magnitude / llama.cpp --------------------------------------------------
 MAGNITUDE_BASE_URL = os.getenv("MAGNITUDE_BASE_URL", "http://127.0.0.1:8080/v1").rstrip("/")
@@ -39,8 +31,30 @@ MAGNITUDE_MODEL = os.getenv(
     "hf:ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf",
 )
 
-MAGNITUDE_TIMEOUT = int(os.getenv("MAGNITUDE_TIMEOUT", "120"))
+MAGNITUDE_TIMEOUT = int(os.getenv("MAGNITUDE_TIMEOUT", "300"))
 MAGNITUDE_API_KEY = os.getenv("MAGNITUDE_API_KEY", "")
+
+# Timeout curto para o health check (probe rápido, sem bloquear o event loop).
+HEALTH_TIMEOUT_SECONDS = 5.0
+
+# Cliente HTTP assíncrono compartilhado: keep-alive evita o overhead de TCP/TLS
+# a cada request e elimina o bloqueio do thread pool causado pelo requests.
+http_client = httpx.AsyncClient(timeout=httpx.Timeout(MAGNITUDE_TIMEOUT))
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    yield
+    await http_client.aclose()
+
+
+app = FastAPI(lifespan=lifespan)
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 def chat_endpoint() -> str:
@@ -437,10 +451,10 @@ def _extract_ai_tutor_data(data: dict, user_text: str, history_snapshot: list[di
 
 
 @app.get("/api/health")
-def health():
+async def health():
     try:
-        r = requests.get(f"{MAGNITUDE_BASE_URL}/models", timeout=5)
-        models = r.json().get("data", []) if r.ok else []
+        r = await http_client.get(f"{MAGNITUDE_BASE_URL}/models", timeout=HEALTH_TIMEOUT_SECONDS)
+        models = r.json().get("data", []) if r.is_success else []
         names = [m.get("id") for m in models if isinstance(m, dict)]
     except Exception as exc:
         return {
@@ -468,6 +482,7 @@ async def chat_audio(
     language: str = Form("en"),
 ):
     lang = "it" if language == "it" else "en"
+    lang_tag = "Italian" if lang == "it" else "English"
 
     if lang == "it" and not voice.startswith("it-"):
         active_voice = "it-IT-ElsaNeural"
@@ -477,18 +492,18 @@ async def chat_audio(
         active_voice = voice
 
     async with history_lock:
-        conversation_history[0]["content"] = build_system_prompt(scenario, level, lang)
-
-        if len(conversation_history) > 9:
-            del conversation_history[1:-8]
+        new_sys_prompt = build_system_prompt(scenario, level, lang)
+        if not conversation_history or conversation_history[0]["content"] != new_sys_prompt:
+            conversation_history.clear()
+            conversation_history.append({"role": "system", "content": new_sys_prompt})
+        elif len(conversation_history) > 5:
+            del conversation_history[1:-4]
 
         history_snapshot = [dict(item) for item in conversation_history]
 
     with tempfile.NamedTemporaryFile(delete=False, suffix=".webm") as tmp:
         tmp.write(await audio.read())
         tmp_path = tmp.name
-
-    tts_path = tmp_path + ".mp3"
 
     try:
         user_text = await run_in_threadpool(_transcribe, tmp_path, lang)
@@ -498,7 +513,10 @@ async def chat_audio(
 
         request_messages = [
             *history_snapshot,
-            {"role": "user", "content": user_text},
+            {
+                "role": "user",
+                "content": f"[Target Language: {lang_tag} — respond strictly in {lang_tag}] {user_text}",
+            },
         ]
 
         payload = {
@@ -515,40 +533,52 @@ async def chat_audio(
             "reasoning": {"enabled": False},
         }
 
-        try:
-            res = await run_in_threadpool(
-                lambda: requests.post(
+        ai_data = None
+        last_error_msg = ""
+        for attempt in range(2):
+            try:
+                res = await http_client.post(
                     chat_endpoint(),
                     json=payload,
                     headers=headers(),
-                    timeout=MAGNITUDE_TIMEOUT,
                 )
-            )
-            res.raise_for_status()
-        except requests.exceptions.ConnectionError:
-            return {
-                "error": f"Servidor IA não acessível em {chat_endpoint()}. "
-                         "Confira se o llama-server está rodando e use /api/health."
-            }
-        except requests.exceptions.HTTPError as exc:
-            body = exc.response.text[:300] if exc.response is not None else ""
-            return {
-                "error": f"Erro do servidor ({exc.response.status_code}): {body}"
-            }
+                res.raise_for_status()
+            except httpx.ConnectError:
+                return {
+                    "error": f"Servidor IA não acessível em {chat_endpoint()}. "
+                             "Confira se o llama-server está rodando e use /api/health."
+                }
+            except httpx.TimeoutException:
+                return {"error": f"Tempo limite excedido ao consultar {chat_endpoint()}."}
+            except httpx.HTTPStatusError as exc:
+                body = exc.response.text[:300] if exc.response is not None else ""
+                return {
+                    "error": f"Erro do servidor ({exc.response.status_code}): {body}"
+                }
 
-        try:
-            ai_data = await run_in_threadpool(
-                _extract_ai_tutor_data,
-                res.json(),
-                user_text,
-                history_snapshot,
-            )
-        except Exception as exc:
-            log.warning("Falha na sandbox Code Mode (%s):\n%s", exc, traceback.format_exc())
-            return {
-                "error": f"Falha ao executar workflow Code Mode: {exc}",
-                "raw": res.text[:500],
-            }
+            try:
+                ai_data = await run_in_threadpool(
+                    _extract_ai_tutor_data,
+                    res.json(),
+                    user_text,
+                    history_snapshot,
+                )
+                break
+            except Exception as exc:
+                last_error_msg = str(exc)
+                log.warning(
+                    "Tentativa %d falhou na sandbox Code Mode (%s)",
+                    attempt + 1,
+                    exc,
+                )
+                if attempt == 0:
+                    await asyncio.sleep(0.5)
+                    continue
+                log.warning("Traceback final:\n%s", traceback.format_exc())
+                return {
+                    "error": f"Falha ao executar workflow Code Mode: {last_error_msg}",
+                    "raw": res.text[:500],
+                }
 
         tutor_result = _normalize_tutor_result(ai_data, user_text, lang)
 
@@ -565,21 +595,29 @@ async def chat_audio(
         )
 
         async with history_lock:
-            conversation_history.append({"role": "user", "content": user_text})
-            conversation_history.append({
-                "role": "assistant",
-                "content": json.dumps({
-                    "corrected_sentence": corrected_sentence or "",
-                    "explanation_pt": explanation_pt or "",
-                    "reply": reply_text,
-                    "reply_pt": reply_pt,
-                }, ensure_ascii=False),
-            })
+            if conversation_history and conversation_history[0]["content"] == new_sys_prompt:
+                conversation_history.append({"role": "user", "content": user_text})
+                conversation_history.append({
+                    "role": "assistant",
+                    "content": json.dumps({
+                        "corrected_sentence": corrected_sentence or "",
+                        "explanation_pt": explanation_pt or "",
+                        "reply": reply_text,
+                        "reply_pt": reply_pt,
+                    }, ensure_ascii=False),
+                })
 
-        await edge_tts.Communicate(spoken_reply, active_voice).save(tts_path)
+        # TTS em memória: acumula os chunks do stream sem tocar disco,
+        # eliminando a escrita/leitura do arquivo .mp3 intermediário.
+        audio_chunks: list[bytes] = []
+        async for chunk in edge_tts.Communicate(spoken_reply, active_voice).stream():
+            if chunk["type"] == "audio":
+                audio_chunks.append(chunk["data"])
 
-        with open(tts_path, "rb") as audio_file:
-            audio_base64 = base64.b64encode(audio_file.read()).decode("utf-8")
+        if not audio_chunks:
+            return {"error": "Falha ao sintetizar o áudio de resposta."}
+
+        audio_base64 = base64.b64encode(b"".join(audio_chunks)).decode("utf-8")
 
         return {
             "user_text": user_text,
@@ -591,20 +629,20 @@ async def chat_audio(
         }
 
     finally:
-        for path in (tmp_path, tts_path):
-            Path(path).unlink(missing_ok=True)
+        Path(tmp_path).unlink(missing_ok=True)
 
 
 @app.post("/api/reset")
-def reset_chat(
+async def reset_chat(
     scenario: str = Form("free"),
     level: str = Form("intermediate"),
     language: str = Form("en"),
 ):
     lang = "it" if language == "it" else "en"
-    conversation_history.clear()
-    conversation_history.append({
-        "role": "system",
-        "content": build_system_prompt(scenario, level, lang),
-    })
+    async with history_lock:
+        conversation_history.clear()
+        conversation_history.append({
+            "role": "system",
+            "content": build_system_prompt(scenario, level, lang),
+        })
     return {"status": "ok"}
